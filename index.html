@@ -3,6 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
   <meta name="theme-color" content="#0f3d7a" />
   <title>Sistem Pelaporan Guru Bertugas</title>
   <style>
@@ -3905,19 +3908,29 @@ textarea.form-control {
   "use strict";
 
   const CONFIG_KEY = "spgb_google_integration_v1";
+  const PENDING_KEY = "spgb_pending_sync_v1";
   const DEFAULT_WEB_APP_URL = "https://script.google.com/macros/s/AKfycbzSg53vRaFDZFxpbVh3zPxqAp2sBUujQ1wmLD0lPvJrknvxk4DV0G1M9Oqx2cIQI3ny/exec";
-  const DEFAULT_SHEET_ID = "1Pr1u2tEs0uJFXfAcRKA7KdweKxe1-czqQpZRJkzCGwk";
-  const DEFAULT_DRIVE_ID = "1mu0_4MhCJdX_n3jdfclgdWfW96II3KGr";
+  const DEFAULT_SHEET_ID = "1QYPDF3d8rTiJl78y5m3fHIRUcEe_WGo8_ZMj2W0voiU";
+  const DEFAULT_DRIVE_ID = "1pwB_EMDVOToUQONloGltkl2vx6NwAxHp";
+  const LEGACY_SHEET_ID = "1Pr1u2tEs0uJFXfAcRKA7KdweKxe1-czqQpZRJkzCGwk";
+  const LEGACY_DRIVE_ID = "1mu0_4MhCJdX_n3jdfclgdWfW96II3KGr";
 
   function loadConfig() {
     try {
       const raw = global.localStorage.getItem(CONFIG_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
+        const webAppUrl = String(parsed.webAppUrl !== undefined && parsed.webAppUrl !== "" ? parsed.webAppUrl : DEFAULT_WEB_APP_URL).trim();
+        let sheetId = String(parsed.sheetId || DEFAULT_SHEET_ID).trim();
+        let driveFolderId = String(parsed.driveFolderId || DEFAULT_DRIVE_ID).trim();
+        if (webAppUrl === DEFAULT_WEB_APP_URL) {
+          if (!sheetId || sheetId === LEGACY_SHEET_ID) sheetId = DEFAULT_SHEET_ID;
+          if (!driveFolderId || driveFolderId === LEGACY_DRIVE_ID) driveFolderId = DEFAULT_DRIVE_ID;
+        }
         return {
-          webAppUrl: String(parsed.webAppUrl !== undefined && parsed.webAppUrl !== "" ? parsed.webAppUrl : DEFAULT_WEB_APP_URL).trim(),
-          sheetId: String(parsed.sheetId || DEFAULT_SHEET_ID).trim(),
-          driveFolderId: String(parsed.driveFolderId || DEFAULT_DRIVE_ID).trim(),
+          webAppUrl: webAppUrl,
+          sheetId: sheetId,
+          driveFolderId: driveFolderId,
           autoSync: parsed.autoSync !== false,
           syncIntervalSec: Math.max(20, Number(parsed.syncIntervalSec) || 60),
           lastSyncedAt: parsed.lastSyncedAt || null
@@ -3962,6 +3975,76 @@ textarea.form-control {
     return "https://drive.google.com/drive/folders/" + loadConfig().driveFolderId;
   }
 
+  // Barisan gilir penyegerakan luar talian (supaya perubahan tempatan tidak hilang)
+  function getPendingQueue() {
+    try {
+      const raw = global.localStorage.getItem(PENDING_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function writePendingQueue(queue) {
+    try {
+      global.localStorage.setItem(PENDING_KEY, JSON.stringify(queue || []));
+    } catch (e) {}
+  }
+
+  function enqueuePending(type, id, meta) {
+    const queue = getPendingQueue();
+    const key = type + ":" + String(id || "config");
+    const conflicts = {
+      saveReport: ["deleteReport:" + id, "reviewReport:" + id],
+      reviewReport: ["deleteReport:" + id],
+      deleteReport: ["saveReport:" + id, "reviewReport:" + id],
+      saveTeacher: ["deleteTeacher:" + id],
+      deleteTeacher: ["saveTeacher:" + id],
+      saveSchedule: ["deleteSchedule:" + id],
+      deleteSchedule: ["saveSchedule:" + id]
+    };
+    const removeKeys = (conflicts[type] || []).concat([key]);
+    const filtered = queue.filter(function (item) {
+      return removeKeys.indexOf(item.key) === -1;
+    });
+    filtered.push({
+      key: key,
+      type: type,
+      id: id || "config",
+      meta: meta || null,
+      queuedAt: new Date().toISOString()
+    });
+    writePendingQueue(filtered);
+    return filtered;
+  }
+
+  function dequeuePending(key) {
+    const queue = getPendingQueue().filter(function (item) { return item.key !== key; });
+    writePendingQueue(queue);
+    return queue;
+  }
+
+  function clearPendingQueue() {
+    writePendingQueue([]);
+  }
+
+  function hasPendingForStore(store) {
+    const map = {
+      reports: ["saveReport", "reviewReport", "deleteReport"],
+      teachers: ["saveTeacher", "deleteTeacher", "syncAllTeachers"],
+      schedules: ["saveSchedule", "deleteSchedule", "syncAllSchedules"],
+      settings: ["saveSettings"],
+      users: ["saveSettings"]
+    };
+    const types = map[store] || [];
+    return getPendingQueue().some(function (item) { return types.indexOf(item.type) !== -1; });
+  }
+
+  function getPendingCount() {
+    return getPendingQueue().length;
+  }
+
   async function apiGet(action, extraParams) {
     const cfg = loadConfig();
     if (!cfg.webAppUrl) throw new Error("URL Web App Apps Script belum ditetapkan.");
@@ -3999,7 +4082,14 @@ textarea.form-control {
   }
 
   async function ping() {
-    return apiGet("ping");
+    const data = await apiGet("ping");
+    if (data && (data.sheetId || data.driveFolderId)) {
+      const cfg = loadConfig();
+      if (data.sheetId) cfg.sheetId = data.sheetId;
+      if (data.driveFolderId) cfg.driveFolderId = data.driveFolderId;
+      saveConfig(cfg);
+    }
+    return data;
   }
 
   async function pullAll() {
@@ -4018,8 +4108,23 @@ textarea.form-control {
     });
   }
 
+  async function apiPostAllowNotFound(payload) {
+    const cfg = loadConfig();
+    if (!cfg.webAppUrl) throw new Error("URL Web App Apps Script belum ditetapkan.");
+    const res = await fetch(cfg.webAppUrl, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(payload),
+      redirect: "follow"
+    });
+    if (!res.ok) throw new Error("Ralat HTTP " + res.status + " semasa menghantar ke Google.");
+    const data = await res.json();
+    if (!data.ok && data.error) throw new Error(data.error);
+    return data;
+  }
+
   async function deleteReport(id) {
-    return apiPost({ action: "deleteReport", id: id });
+    return apiPostAllowNotFound({ action: "deleteReport", id: id });
   }
 
   async function reviewReport(id, status, semakan) {
@@ -4031,7 +4136,7 @@ textarea.form-control {
   }
 
   async function deleteTeacher(id) {
-    return apiPost({ action: "deleteTeacher", id: id });
+    return apiPostAllowNotFound({ action: "deleteTeacher", id: id });
   }
 
   async function saveSchedule(schedule) {
@@ -4039,10 +4144,14 @@ textarea.form-control {
   }
 
   async function deleteSchedule(id) {
-    return apiPost({ action: "deleteSchedule", id: id });
+    return apiPostAllowNotFound({ action: "deleteSchedule", id: id });
   }
 
   async function saveSettings(settings) {
+    const serialized = JSON.stringify(settings || {});
+    if (serialized.length > 48000) {
+      throw new Error("Saiz data tetapan/logo melebihi had sel Google Sheet (50,000 aksara). Sila guna logo bersaiz lebih kecil.");
+    }
     return apiPost({ action: "saveSettings", settings: settings });
   }
 
@@ -4078,6 +4187,12 @@ textarea.form-control {
     isConfigured: isConfigured,
     getSheetUrl: getSheetUrl,
     getDriveFolderUrl: getDriveFolderUrl,
+    getPendingQueue: getPendingQueue,
+    enqueuePending: enqueuePending,
+    dequeuePending: dequeuePending,
+    clearPendingQueue: clearPendingQueue,
+    hasPendingForStore: hasPendingForStore,
+    getPendingCount: getPendingCount,
     ping: ping,
     pullAll: pullAll,
     pushReport: pushReport,
@@ -4119,6 +4234,7 @@ textarea.form-control {
           negeri: "Selangor",
           logoDataUrl: "",
           guruBesar: "En. Hishamuddin bin Abdul Rahman",
+          pkHem: "Pn. Hajjah Rosmah binti Ismail",
           gpk: "Pn. Hajjah Rosmah binti Ismail",
           enrolmen: 620,
           hariPersekolahan: "isnin-jumaat", // atau "ahad-khamis"
@@ -4899,8 +5015,9 @@ textarea.form-control {
     const keb = (isEdit && editingReport.kebersihan) || {
       kelas: "Baik", tandas: "Baik", kantin: "Baik", kawasan: "Baik", catatan: ""
     };
+    const pkName = school.pkHem || school.gpk || "";
     const perh = (isEdit && editingReport.perhimpunan) || {
-      status: "Dilaksanakan", pengumuman: "", guruAmanat: school.pkHem || "", catatan: ""
+      status: "Dilaksanakan", pengumuman: "", guruAmanat: pkName, catatan: ""
     };
     const keh = (isEdit && editingReport.kehadiran) || {
       hadir: "", tidakHadir: "", jumlah: 0, peratus: 0, catatan: ""
@@ -4916,7 +5033,7 @@ textarea.form-control {
       .filter(function (t) { return t.aktif !== false; })
       .map(function (t) { return t.nama; });
     if (school.guruBesar && teacherOptions.indexOf(school.guruBesar) === -1) teacherOptions.unshift(school.guruBesar);
-    if (school.pkHem && teacherOptions.indexOf(school.pkHem) === -1) teacherOptions.unshift(school.pkHem);
+    if (pkName && teacherOptions.indexOf(pkName) === -1) teacherOptions.unshift(pkName);
 
     const uniqueGroups = ["Kumpulan A", "Kumpulan B", "Kumpulan C", "Kumpulan D"];
     ctx.schedules.forEach(function (s) {
@@ -5751,20 +5868,26 @@ textarea.form-control {
         }
         try {
           const payload = collectPayload("Draf");
+          await DB.put("reports", payload);
           let sheetMsg = "";
           if (global.SPGBGoogle && global.SPGBGoogle.isConfigured()) {
             try {
               btnDraft.disabled = true;
               const res = await global.SPGBGoogle.pushReport(payload, true);
-              if (res && Array.isArray(res.gambar)) payload.gambar = res.gambar;
+              if (res && Array.isArray(res.gambar)) {
+                payload.gambar = res.gambar;
+                await DB.put("reports", payload);
+              }
+              global.SPGBGoogle.dequeuePending("saveReport:" + payload.id);
               sheetMsg = " & disegerak ke Google Sheet";
             } catch (syncErr) {
-              sheetMsg = " (simpan tempatan sahaja: " + syncErr.message + ")";
+              global.SPGBGoogle.enqueuePending("saveReport", payload.id, { allowDuplicate: true });
+              sheetMsg = " (disimpan tempatan; akan auto-sync ke Google Sheet apabila sambungan pulih)";
             } finally {
               btnDraft.disabled = false;
+              if (ctx.refreshSyncBadge) ctx.refreshSyncBadge();
             }
           }
-          await DB.put("reports", payload);
           await ctx.refreshData();
           editingReport = payload;
           document.getElementById("form-status-chip").innerHTML = U.statusBadgeHTML("Draf");
@@ -5808,6 +5931,7 @@ textarea.form-control {
       if (!ok) return;
 
       try {
+        await DB.put("reports", preview);
         let syncStatusText = "disimpan dalam pangkalan data tempatan.";
         const submitBtn = document.getElementById("btn-submit-report");
         if (global.SPGBGoogle && global.SPGBGoogle.isConfigured()) {
@@ -5817,18 +5941,23 @@ textarea.form-control {
               submitBtn.innerHTML = U.icon("refresh") + " Menghantar ke Google Sheet...";
             }
             const res = await global.SPGBGoogle.pushReport(preview, false);
-            if (res && Array.isArray(res.gambar)) preview.gambar = res.gambar;
-            syncStatusText = "<b>berjaya dihantar terus ke Google Sheet &amp; Google Drive</b> untuk semakan pentadbir.";
+            if (res && Array.isArray(res.gambar)) {
+              preview.gambar = res.gambar;
+              await DB.put("reports", preview);
+            }
+            global.SPGBGoogle.dequeuePending("saveReport:" + preview.id);
+            syncStatusText = "<b>berjaya dihantar terus ke Google Sheet &amp; Google Drive</b> untuk semakan pentadbir (kekal di semua peranti).";
           } catch (syncErr) {
-            syncStatusText = "disimpan secara tempatan. (Nota Google Sheet: " + U.esc(syncErr.message) + ")";
+            global.SPGBGoogle.enqueuePending("saveReport", preview.id, { allowDuplicate: false });
+            syncStatusText = "disimpan secara tempatan dan dijadualkan untuk auto-sync ke Google Sheet. (Nota: " + U.esc(syncErr.message) + ")";
           } finally {
             if (submitBtn) {
               submitBtn.disabled = false;
               submitBtn.innerHTML = U.icon("send") + " Hantar Laporan";
             }
+            if (ctx.refreshSyncBadge) ctx.refreshSyncBadge();
           }
         }
-        await DB.put("reports", preview);
         await ctx.refreshData();
         U.openModal({
           title: "Laporan Berjaya Dihantar!",
@@ -5984,14 +6113,18 @@ textarea.form-control {
               }
             });
             await DB.put("reports", updated);
-            if (global.SPGBGoogle && global.SPGBGoogle.isConfigured()) {
-              try {
-                await global.SPGBGoogle.reviewReport(updated.id, updated.status, updated.semakan);
-              } catch (e) {}
+            let syncOk = true;
+            if (ctx.syncReviewToGoogle) {
+              syncOk = await ctx.syncReviewToGoogle(updated);
             }
             await ctx.refreshData();
             U.closeModal();
-            U.toast("Laporan dipulangkan kepada guru bertugas sebagai draf.", "warning");
+            U.toast(
+              syncOk
+                ? "Laporan dipulangkan kepada guru bertugas & disegerak ke Google Sheet."
+                : "Laporan dipulangkan (disimpan tempatan; akan auto-sync ke Google Sheet).",
+              "warning"
+            );
             if (onDone) onDone();
           }
         },
@@ -6016,16 +6149,18 @@ textarea.form-control {
               }
             });
             await DB.put("reports", updated);
-            if (global.SPGBGoogle && global.SPGBGoogle.isConfigured()) {
-              try {
-                await global.SPGBGoogle.reviewReport(updated.id, updated.status, updated.semakan);
-              } catch (e) {
-                U.toast("Disimpan tempatan, gagal segerak ke Google Sheet: " + e.message, "warning");
-              }
+            let syncOk = true;
+            if (ctx.syncReviewToGoogle) {
+              syncOk = await ctx.syncReviewToGoogle(updated);
             }
             await ctx.refreshData();
             U.closeModal();
-            U.toast("Laporan " + report.noRujukan + " berjaya disahkan & ditandakan Disemak.", "success");
+            U.toast(
+              syncOk
+                ? "Laporan " + report.noRujukan + " berjaya disahkan & disegerak ke Google Sheet."
+                : "Laporan " + report.noRujukan + " disahkan (disimpan tempatan; akan auto-sync).",
+              syncOk ? "success" : "warning"
+            );
             if (onDone) onDone();
           }
         }
@@ -6076,12 +6211,18 @@ textarea.form-control {
               aktif: document.getElementById("t-aktif").checked
             };
             await DB.put("teachers", rec);
-            if (global.SPGBGoogle && global.SPGBGoogle.isConfigured()) {
-              try { await global.SPGBGoogle.saveTeacher(rec); } catch (e) {}
+            let syncOk = true;
+            if (ctx.syncTeacherChange) {
+              syncOk = await ctx.syncTeacherChange("save", rec);
             }
             await ctx.refreshData();
             U.closeModal();
-            U.toast("Rekod guru berjaya disimpan.", "success");
+            U.toast(
+              syncOk
+                ? "Rekod guru berjaya disimpan & disegerak ke Google Sheet."
+                : "Rekod guru disimpan tempatan (akan auto-sync ke Google Sheet).",
+              syncOk ? "success" : "warning"
+            );
             if (onDone) onDone();
           }
         }
@@ -6162,12 +6303,18 @@ textarea.form-control {
               catatan: document.getElementById("sch-catatan").value.trim()
             };
             await DB.put("schedules", rec);
-            if (global.SPGBGoogle && global.SPGBGoogle.isConfigured()) {
-              try { await global.SPGBGoogle.saveSchedule(rec); } catch (e) {}
+            let syncOk = true;
+            if (ctx.syncScheduleChange) {
+              syncOk = await ctx.syncScheduleChange("save", rec);
             }
             await ctx.refreshData();
             U.closeModal();
-            U.toast("Jadual bertugas Minggu " + minggu + " berjaya disimpan.", "success");
+            U.toast(
+              syncOk
+                ? "Jadual bertugas Minggu " + minggu + " berjaya disimpan & disegerak ke Google Sheet."
+                : "Jadual bertugas Minggu " + minggu + " disimpan tempatan (akan auto-sync ke Google Sheet).",
+              syncOk ? "success" : "warning"
+            );
             if (onDone) onDone();
           }
         }
@@ -6386,8 +6533,17 @@ textarea.form-control {
         });
         if (!ok) return;
         await DB.remove("teachers", t.id);
+        let syncOk = true;
+        if (ctx.syncTeacherChange) {
+          syncOk = await ctx.syncTeacherChange("delete", t);
+        }
         await ctx.refreshData();
-        U.toast("Rekod guru dipadam.", "success");
+        U.toast(
+          syncOk
+            ? "Rekod guru dipadam & disegerak ke Google Sheet."
+            : "Rekod guru dipadam tempatan (akan auto-sync ke Google Sheet).",
+          syncOk ? "success" : "warning"
+        );
         renderAdminPage(container, ctx);
       });
     });
@@ -6412,8 +6568,17 @@ textarea.form-control {
         });
         if (!ok) return;
         await DB.remove("schedules", s.id);
+        let syncOk = true;
+        if (ctx.syncScheduleChange) {
+          syncOk = await ctx.syncScheduleChange("delete", s);
+        }
         await ctx.refreshData();
-        U.toast("Jadual dipadam.", "success");
+        U.toast(
+          syncOk
+            ? "Jadual dipadam & disegerak ke Google Sheet."
+            : "Jadual dipadam tempatan (akan auto-sync ke Google Sheet).",
+          syncOk ? "success" : "warning"
+        );
         renderAdminPage(container, ctx);
       });
     });
@@ -6474,9 +6639,18 @@ textarea.form-control {
               aktif: document.getElementById("usr-aktif").checked
             };
             await DB.put("users", rec);
+            let syncOk = true;
+            if (ctx.syncSettingsToGoogle) {
+              syncOk = await ctx.syncSettingsToGoogle();
+            }
             await ctx.refreshData();
             U.closeModal();
-            U.toast("Akaun pengguna berjaya disimpan.", "success");
+            U.toast(
+              syncOk
+                ? "Akaun pengguna berjaya disimpan & disegerak ke Google Sheet (kekal di semua peranti)."
+                : "Akaun pengguna disimpan tempatan (akan auto-sync ke Google Sheet).",
+              syncOk ? "success" : "warning"
+            );
             if (onDone) onDone();
           }
         }
@@ -6514,7 +6688,7 @@ textarea.form-control {
           '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
           '<button type="button" id="btn-upload-logo" class="btn btn-outline-primary btn-sm">' + U.icon("upload") + " Muat Naik Logo</button>" +
           (sch.logoDataUrl ? '<button type="button" id="btn-reset-logo" class="btn btn-outline btn-sm">Guna Logo Lalai</button>' : "") +
-          '</div><div class="form-hint">Dipaparkan pada Dashboard, skrin log masuk dan cetakan laporan PDF.</div></div></div>' +
+          '</div><div class="form-hint">Dipaparkan pada Dashboard, skrin log masuk dan cetakan laporan PDF (disegerak automatik ke semua peranti).</div></div></div>' +
 
           '<div class="grid-2">' +
           '<div class="form-group"><label class="form-label">Nama Sekolah</label><input type="text" id="cfg-nama" class="form-control" value="' + U.esc(sch.nama) + '" /></div>' +
@@ -6522,7 +6696,7 @@ textarea.form-control {
           '<div class="form-group"><label class="form-label">No. Telefon</label><input type="text" id="cfg-tel" class="form-control" value="' + U.esc(sch.telefon) + '" /></div>' +
           '<div class="form-group"><label class="form-label">Emel Rasmi</label><input type="email" id="cfg-emel" class="form-control" value="' + U.esc(sch.emel) + '" /></div>' +
           '<div class="form-group"><label class="form-label">Nama Guru Besar</label><input type="text" id="cfg-gb" class="form-control" value="' + U.esc(sch.guruBesar) + '" /></div>' +
-          '<div class="form-group"><label class="form-label">Nama Penolong Kanan HEM</label><input type="text" id="cfg-pk" class="form-control" value="' + U.esc(sch.pkHem) + '" /></div>' +
+          '<div class="form-group"><label class="form-label">Nama Penolong Kanan HEM</label><input type="text" id="cfg-pk" class="form-control" value="' + U.esc(sch.pkHem || sch.gpk || "") + '" /></div>' +
           '<div class="form-group"><label class="form-label">Jumlah Enrolmen Murid</label><input type="number" id="cfg-enrolmen" class="form-control" value="' + U.esc(sch.enrolmen) + '" /></div>' +
           '<div class="form-group"><label class="form-label">Hari Persekolahan</label><select id="cfg-hari" class="form-control">' +
           '<option value="isnin-jumaat"' + (sch.hariPersekolahan === "isnin-jumaat" ? " selected" : "") + ">Isnin – Jumaat (Kumpulan B)</option>" +
@@ -6537,7 +6711,7 @@ textarea.form-control {
           '<div class="form-group"><label class="form-label">Sasaran Kehadiran (%)</label><input type="number" min="50" max="100" id="cfg-sasaran" class="form-control" value="' + U.esc(sys.sasaranKehadiran) + '" /></div>' +
           '<div class="form-group"><label class="form-label">Maksimum Gambar / Laporan</label><input type="number" min="1" max="5" id="cfg-max-img" class="form-control" value="' + U.esc(sys.maxGambar || 5) + '" /></div>' +
           "</div>" +
-          '<button type="submit" class="btn btn-primary">' + U.icon("save") + " Simpan Tetapan Sekolah</button>" +
+          '<button type="submit" id="btn-save-school-cfg" class="btn btn-primary">' + U.icon("save") + " Simpan Tetapan Sekolah</button>" +
           "</form>";
       }
 
@@ -6567,14 +6741,16 @@ textarea.form-control {
 
       if (activeSettingsTab === "google") {
         const connected = G && G.isConfigured();
+        const pendingCount = G ? G.getPendingCount() : 0;
         return '<div class="section-stack">' +
-          '<div class="alert ' + (connected ? "alert-success" : "alert-info") + '">' +
-          U.icon(connected ? "checkCircle" : "database") +
+          '<div class="alert ' + (connected ? (pendingCount ? "alert-warning" : "alert-success") : "alert-info") + '">' +
+          U.icon(connected ? (pendingCount ? "alert" : "checkCircle") : "database") +
           '<div class="alert-content"><b>Status Integrasi: ' + (connected ? "Disambung ke Google Apps Script" : "Belum Disambung (Mod Tempatan)") + "</b>" +
+          (pendingCount ? "<br><b>" + pendingCount + " perubahan tempatan</b> sedang menunggu untuk disegerakkan ke Google Sheet." : "") +
           (gCfg.lastSyncedAt
             ? "<br>Segerak terakhir: " + U.esc(U.formatDateTimeBM(gCfg.lastSyncedAt))
             : (connected
-              ? "<br>URL Web App telah dikonfigurasi. Dashboard akan auto-sync dengan Google Sheet secara berkala."
+              ? "<br>URL Web App telah dikonfigurasi. Semua perubahan (tetapan, pengguna, guru, jadual &amp; laporan) akan kekal di semua peranti."
               : "<br>Tampal Web App URL Apps Script di bawah untuk mengaktifkan auto-sync Google Sheet &amp; penjanaan PDF ke Google Drive.")) +
           "</div></div>" +
 
@@ -6601,7 +6777,7 @@ textarea.form-control {
           '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:16px;">' +
           '<button type="submit" class="btn btn-primary">' + U.icon("save") + " Simpan &amp; Uji Sambungan</button>" +
           '<button type="button" id="btn-g-pull" class="btn btn-success">' + U.icon("refresh") + " Segerak dari Sheet Sekarang</button>" +
-          '<button type="button" id="btn-g-push-all" class="btn btn-outline-primary">' + U.icon("upload") + " Muat Naik Semua Laporan Tempatan</button>" +
+          '<button type="button" id="btn-g-push-all" class="btn btn-outline-primary">' + U.icon("upload") + " Muat Naik Semua Data ke Google Sheet</button>" +
           "</div></form>" +
 
           '<div class="card card-body">' +
@@ -6618,7 +6794,7 @@ textarea.form-control {
       return '<div class="section-stack">' +
         '<div class="alert alert-info">' + U.icon("database") +
         '<div class="alert-content"><b>Enjin Pangkalan Data Aktif:</b> ' + U.esc(DB.getEngineLabel()) +
-        '<br>Semua laporan, jadual, pengguna dan gambar disimpan secara kekal walaupun halaman atau pelayar ditutup.</div></div>' +
+        '<br>Semua laporan, jadual, pengguna, tetapan sekolah dan gambar disimpan secara kekal serta disegerakkan ke Google Sheet untuk semua peranti.</div></div>' +
         '<div class="grid-3">' +
         '<div class="card card-body">' +
         '<h4 style="color:#0f3d7a;margin-bottom:6px;">Muat Turun Sandaran (JSON)</h4>' +
@@ -6669,7 +6845,15 @@ textarea.form-control {
         upInp.addEventListener("change", async function () {
           if (!upInp.files || !upInp.files[0]) return;
           try {
-            pendingLogo = await U.compressImage(upInp.files[0], 400, 0.9);
+            const file = upInp.files[0];
+            let compressed = await U.compressImage(file, 220, 0.82);
+            if (compressed.length > 26000) {
+              compressed = await U.compressImage(file, 180, 0.72);
+            }
+            if (compressed.length > 26000) {
+              compressed = await U.compressImage(file, 140, 0.62);
+            }
+            pendingLogo = compressed;
             document.getElementById("cfg-logo-preview").innerHTML = '<img src="' + U.esc(pendingLogo) + '" alt="Pratonton Logo" />';
             U.toast("Logo sedia disimpan. Klik Simpan Tetapan Sekolah.", "info");
           } catch (e) {
@@ -6685,6 +6869,7 @@ textarea.form-control {
       }
       form.addEventListener("submit", async function (ev) {
         ev.preventDefault();
+        const pkVal = document.getElementById("cfg-pk").value.trim();
         const updated = {
           id: "config",
           school: Object.assign({}, sch, {
@@ -6693,7 +6878,8 @@ textarea.form-control {
             telefon: document.getElementById("cfg-tel").value.trim(),
             emel: document.getElementById("cfg-emel").value.trim(),
             guruBesar: document.getElementById("cfg-gb").value.trim(),
-            pkHem: document.getElementById("cfg-pk").value.trim(),
+            pkHem: pkVal,
+            gpk: pkVal,
             enrolmen: Number(document.getElementById("cfg-enrolmen").value) || 600,
             hariPersekolahan: document.getElementById("cfg-hari").value,
             alamat: document.getElementById("cfg-alamat").value.trim(),
@@ -6703,12 +6889,29 @@ textarea.form-control {
             tahunAkademik: Number(document.getElementById("cfg-tahun").value) || 2026,
             sasaranKehadiran: Number(document.getElementById("cfg-sasaran").value) || 95,
             maxGambar: Math.min(5, Math.max(1, Number(document.getElementById("cfg-max-img").value) || 5))
+          }),
+          syncMeta: Object.assign({}, (ctx.settings && ctx.settings.syncMeta) || {}, {
+            updatedAt: new Date().toISOString()
           })
         };
+        const saveBtn = document.getElementById("btn-save-school-cfg");
+        if (saveBtn) {
+          saveBtn.disabled = true;
+          saveBtn.innerHTML = U.icon("refresh") + " Menyimpan &amp; Menyegerak...";
+        }
         await DB.put("settings", updated);
+        let syncOk = true;
+        if (ctx.syncSettingsToGoogle) {
+          syncOk = await ctx.syncSettingsToGoogle();
+        }
         await ctx.refreshData();
         ctx.updateBrandChrome();
-        U.toast("Tetapan sekolah dan sistem berjaya disimpan.", "success");
+        U.toast(
+          syncOk
+            ? "Tetapan sekolah & sistem berjaya disimpan & disegerak ke Google Sheet (kekal di semua peranti)."
+            : "Tetapan disimpan tempatan (akan auto-sync ke Google Sheet apabila sambungan pulih).",
+          syncOk ? "success" : "warning"
+        );
         renderSettingsPage(container, ctx);
       });
     }
@@ -6734,8 +6937,17 @@ textarea.form-control {
         });
         if (!ok) return;
         await DB.remove("users", u.id);
+        let syncOk = true;
+        if (ctx.syncSettingsToGoogle) {
+          syncOk = await ctx.syncSettingsToGoogle();
+        }
         await ctx.refreshData();
-        U.toast("Akaun pengguna dipadam.", "success");
+        U.toast(
+          syncOk
+            ? "Akaun pengguna dipadam & disegerak ke Google Sheet."
+            : "Akaun pengguna dipadam tempatan (akan auto-sync ke Google Sheet).",
+          syncOk ? "success" : "warning"
+        );
         renderSettingsPage(container, ctx);
       });
     });
@@ -6787,21 +6999,24 @@ textarea.form-control {
         bPushAll.addEventListener("click", async function () {
           if (!G.isConfigured()) { U.toast("Sila simpan URL Web App Apps Script terlebih dahulu.", "warning"); return; }
           const ok = await U.confirmDialog({
-            title: "Muat Naik Semua Laporan ke Google Sheet",
-            message: "Tindakan ini akan menyegerakkan kesemua " + ctx.reports.length + " laporan tempatan ke dalam Google Sheet anda. Teruskan?",
+            title: "Muat Naik Semua Data ke Google Sheet",
+            message: "Tindakan ini akan menyegerakkan maklumat sekolah, logo, " + ctx.users.length + " akaun pengguna, " + ctx.teachers.length + " guru, " + ctx.schedules.length + " jadual dan " + ctx.reports.length + " laporan ke Google Sheet supaya kekal di semua peranti. Teruskan?",
             confirmText: "Ya, Muat Naik Semua",
             confirmCls: "btn-success"
           });
           if (!ok) return;
           try {
             bPushAll.disabled = true;
-            U.toast("Sedang memuat naik " + ctx.reports.length + " laporan ke Google Sheet...", "info");
-            const res = await G.bulkSyncReports(ctx.reports);
-            U.toast("Berjaya menyegerakkan " + res.syncedCount + " / " + res.total + " laporan ke Google Sheet!", "success");
+            U.toast("Sedang memuat naik semua data ke Google Sheet...", "info");
+            if (ctx.pushAllLocalDataToGoogle) {
+              const summary = await ctx.pushAllLocalDataToGoogle({ overwriteRemote: false });
+              U.toast("Berjaya memuat naik semua data (Tetapan, " + summary.teachers + " guru, " + summary.schedules + " jadual, " + summary.reports + " laporan) ke Google Sheet!", "success");
+            }
           } catch (err) {
-            U.toast("Ralat segerak pukal: " + err.message, "danger");
+            U.toast("Ralat muat naik semua data: " + err.message, "danger");
           } finally {
             bPushAll.disabled = false;
+            renderSettingsPage(container, ctx);
           }
         });
       }
@@ -6846,7 +7061,7 @@ textarea.form-control {
             const data = JSON.parse(ev.target.result);
             const ok = await U.confirmDialog({
               title: "Sahkan Pemulihan Data",
-              message: "Tindakan ini akan menggantikan data semasa dengan kandungan fail sandaran (" + ((data.stores && data.stores.reports) ? data.stores.reports.length : 0) + " laporan). Teruskan?",
+              message: "Tindakan ini akan menggantikan data semasa dengan kandungan fail sandaran (" + ((data.stores && data.stores.reports) ? data.stores.reports.length : 0) + " laporan) dan menyegerakkannya ke Google Sheet. Teruskan?",
               confirmText: "Ya, Pulihkan Data",
               confirmCls: "btn-success"
             });
@@ -6854,7 +7069,17 @@ textarea.form-control {
             await DB.importBackup(data);
             await ctx.refreshData();
             ctx.updateBrandChrome();
-            U.toast("Semua data berjaya dipulihkan!", "success");
+            if (G && G.isConfigured() && ctx.pushAllLocalDataToGoogle) {
+              U.toast("Data tempatan dipulihkan. Sedang menyegerak ke Google Sheet...", "info");
+              try {
+                await ctx.pushAllLocalDataToGoogle({ overwriteRemote: true });
+                U.toast("Semua data berjaya dipulihkan & disegerak ke Google Sheet!", "success");
+              } catch (syncErr) {
+                U.toast("Data dipulihkan tempatan, tetapi gagal segerak ke Google Sheet: " + syncErr.message, "warning");
+              }
+            } else {
+              U.toast("Semua data berjaya dipulihkan!", "success");
+            }
             renderSettingsPage(container, ctx);
           } catch (err) {
             U.toast("Gagal memulihkan fail sandaran: " + err.message, "danger");
@@ -6868,7 +7093,7 @@ textarea.form-control {
       btnRst.addEventListener("click", async function () {
         const ok = await U.confirmDialog({
           title: "Tetap Semula Data Demo",
-          message: "Semua perubahan semasa akan dipadam dan digantikan dengan data contoh asal. Teruskan?",
+          message: "Semua perubahan semasa akan dipadam dan digantikan dengan data contoh asal (termasuk di Google Sheet jika disambung). Teruskan?",
           confirmText: "Ya, Tetap Semula",
           confirmCls: "btn-danger"
         });
@@ -6876,7 +7101,17 @@ textarea.form-control {
         await DB.seedAll(global.SPGBSeed.buildSeedData());
         await ctx.refreshData();
         ctx.updateBrandChrome();
-        U.toast("Pangkalan data telah ditetapkan semula ke data demo.", "success");
+        if (G && G.isConfigured() && ctx.pushAllLocalDataToGoogle) {
+          U.toast("Menyegerakkan data demo ke Google Sheet...", "info");
+          try {
+            await ctx.pushAllLocalDataToGoogle({ overwriteRemote: true });
+            U.toast("Pangkalan data & Google Sheet telah ditetapkan semula ke data demo.", "success");
+          } catch (syncErr) {
+            U.toast("Data tempatan ditetapkan semula, tetapi gagal segerak ke Google Sheet: " + syncErr.message, "warning");
+          }
+        } else {
+          U.toast("Pangkalan data telah ditetapkan semula ke data demo.", "success");
+        }
         ctx.navigate("dashboard");
       });
     }
@@ -7103,6 +7338,9 @@ textarea.form-control {
 
   const G = global.SPGBGoogle;
   let autoSyncTimer = null;
+  let syncInFlight = null;
+  let lastPullFinishedAt = 0;
+  let initialSyncPromise = null;
 
   function updateSyncUI(status, customLabel) {
     const btn = document.getElementById("topbar-sync-btn");
@@ -7124,50 +7362,392 @@ textarea.form-control {
     }
   }
 
+  function refreshSyncBadge() {
+    if (!G || !G.isConfigured()) {
+      updateSyncUI("offline");
+      return;
+    }
+    const pending = G.getPendingCount();
+    if (pending > 0) {
+      updateSyncUI("error", "Belum Segerak (" + pending + ")");
+    } else {
+      updateSyncUI("online");
+    }
+  }
+
+  async function buildCloudSettingsPayload(extraMeta) {
+    const localCfg = (await DB.getById("settings", "config")) || state.settings || global.SPGBSeed.buildSeedData().settings[0];
+    const users = await DB.getAll("users");
+    const syncMeta = Object.assign({}, localCfg.syncMeta || {}, extraMeta || {}, {
+      updatedAt: new Date().toISOString()
+    });
+    const cleanLocal = {
+      id: "config",
+      school: localCfg.school,
+      system: localCfg.system,
+      syncMeta: syncMeta
+    };
+    await DB.put("settings", cleanLocal);
+    state.settings = cleanLocal;
+    return {
+      id: "config",
+      school: cleanLocal.school,
+      system: cleanLocal.system,
+      users: users,
+      syncMeta: syncMeta
+    };
+  }
+
+  async function syncSettingsToGoogle(extraMeta) {
+    if (!G || !G.isConfigured()) return true;
+    try {
+      const payload = await buildCloudSettingsPayload(extraMeta);
+      await G.saveSettings(payload);
+      G.dequeuePending("saveSettings:config");
+      refreshSyncBadge();
+      return true;
+    } catch (err) {
+      console.warn("Gagal segerak tetapan ke Google Sheet:", err);
+      G.enqueuePending("saveSettings", "config");
+      refreshSyncBadge();
+      return false;
+    }
+  }
+
+  async function syncTeacherChange(mode, teacher) {
+    if (!G || !G.isConfigured()) return true;
+    const meta = (state.settings && state.settings.syncMeta) || {};
+    try {
+      if (!meta.teachersSynced) {
+        const allTeachers = await DB.getAll("teachers");
+        for (let i = 0; i < allTeachers.length; i++) {
+          await G.saveTeacher(allTeachers[i]);
+        }
+        if (mode === "delete" && teacher && teacher.id) {
+          await G.deleteTeacher(teacher.id);
+        }
+        const okMeta = await syncSettingsToGoogle({ teachersSynced: true });
+        if (!okMeta) throw new Error("Gagal mengemaskini metadata guru.");
+        G.dequeuePending("syncAllTeachers:all");
+        refreshSyncBadge();
+        return true;
+      }
+      if (mode === "delete") {
+        await G.deleteTeacher(teacher.id);
+        G.dequeuePending("deleteTeacher:" + teacher.id);
+      } else {
+        await G.saveTeacher(teacher);
+        G.dequeuePending("saveTeacher:" + teacher.id);
+      }
+      refreshSyncBadge();
+      return true;
+    } catch (err) {
+      console.warn("Gagal segerak guru ke Google Sheet:", err);
+      if (!meta.teachersSynced) {
+        G.enqueuePending("syncAllTeachers", "all");
+      } else {
+        G.enqueuePending(mode === "delete" ? "deleteTeacher" : "saveTeacher", teacher.id);
+      }
+      refreshSyncBadge();
+      return false;
+    }
+  }
+
+  async function syncScheduleChange(mode, schedule) {
+    if (!G || !G.isConfigured()) return true;
+    const meta = (state.settings && state.settings.syncMeta) || {};
+    try {
+      if (!meta.schedulesSynced) {
+        const allSchedules = await DB.getAll("schedules");
+        for (let i = 0; i < allSchedules.length; i++) {
+          await G.saveSchedule(allSchedules[i]);
+        }
+        if (mode === "delete" && schedule && schedule.id) {
+          await G.deleteSchedule(schedule.id);
+        }
+        const okMeta = await syncSettingsToGoogle({ schedulesSynced: true });
+        if (!okMeta) throw new Error("Gagal mengemaskini metadata jadual.");
+        G.dequeuePending("syncAllSchedules:all");
+        refreshSyncBadge();
+        return true;
+      }
+      if (mode === "delete") {
+        await G.deleteSchedule(schedule.id);
+        G.dequeuePending("deleteSchedule:" + schedule.id);
+      } else {
+        await G.saveSchedule(schedule);
+        G.dequeuePending("saveSchedule:" + schedule.id);
+      }
+      refreshSyncBadge();
+      return true;
+    } catch (err) {
+      console.warn("Gagal segerak jadual ke Google Sheet:", err);
+      if (!meta.schedulesSynced) {
+        G.enqueuePending("syncAllSchedules", "all");
+      } else {
+        G.enqueuePending(mode === "delete" ? "deleteSchedule" : "saveSchedule", schedule.id);
+      }
+      refreshSyncBadge();
+      return false;
+    }
+  }
+
+  async function syncReviewToGoogle(updatedReport) {
+    if (!G || !G.isConfigured()) return true;
+    try {
+      try {
+        await G.reviewReport(updatedReport.id, updatedReport.status, updatedReport.semakan);
+      } catch (revErr) {
+        // Jika laporan belum wujud dalam Google Sheet, muat naik laporan penuh
+        await G.pushReport(updatedReport, true);
+      }
+      G.dequeuePending("reviewReport:" + updatedReport.id);
+      G.dequeuePending("saveReport:" + updatedReport.id);
+      refreshSyncBadge();
+      return true;
+    } catch (err) {
+      console.warn("Gagal segerak semakan laporan ke Google Sheet:", err);
+      G.enqueuePending("reviewReport", updatedReport.id);
+      refreshSyncBadge();
+      return false;
+    }
+  }
+
+  async function syncDeleteReportToGoogle(reportId) {
+    if (!G || !G.isConfigured()) return true;
+    try {
+      await G.deleteReport(reportId);
+      G.dequeuePending("deleteReport:" + reportId);
+      refreshSyncBadge();
+      return true;
+    } catch (err) {
+      console.warn("Gagal padam laporan di Google Sheet:", err);
+      G.enqueuePending("deleteReport", reportId);
+      refreshSyncBadge();
+      return false;
+    }
+  }
+
+  async function flushPendingSync() {
+    if (!G || !G.isConfigured()) return;
+    const queue = G.getPendingQueue();
+    if (!queue.length) return;
+    for (let i = 0; i < queue.length; i++) {
+      const item = queue[i];
+      try {
+        if (item.type === "saveSettings") {
+          const payload = await buildCloudSettingsPayload();
+          await G.saveSettings(payload);
+        } else if (item.type === "syncAllTeachers") {
+          const allTeachers = await DB.getAll("teachers");
+          for (let j = 0; j < allTeachers.length; j++) {
+            await G.saveTeacher(allTeachers[j]);
+          }
+          const payload = await buildCloudSettingsPayload({ teachersSynced: true });
+          await G.saveSettings(payload);
+        } else if (item.type === "saveTeacher") {
+          const t = await DB.getById("teachers", item.id);
+          if (t) await G.saveTeacher(t);
+        } else if (item.type === "deleteTeacher") {
+          await G.deleteTeacher(item.id);
+        } else if (item.type === "syncAllSchedules") {
+          const allSchedules = await DB.getAll("schedules");
+          for (let j = 0; j < allSchedules.length; j++) {
+            await G.saveSchedule(allSchedules[j]);
+          }
+          const payload = await buildCloudSettingsPayload({ schedulesSynced: true });
+          await G.saveSettings(payload);
+        } else if (item.type === "saveSchedule") {
+          const s = await DB.getById("schedules", item.id);
+          if (s) await G.saveSchedule(s);
+        } else if (item.type === "deleteSchedule") {
+          await G.deleteSchedule(item.id);
+        } else if (item.type === "saveReport") {
+          const r = await DB.getById("reports", item.id);
+          if (r) {
+            const allowDup = item.meta ? item.meta.allowDuplicate !== false : true;
+            const res = await G.pushReport(r, allowDup);
+            if (res && Array.isArray(res.gambar)) {
+              r.gambar = res.gambar;
+              await DB.put("reports", r);
+            }
+          }
+        } else if (item.type === "reviewReport") {
+          const r = await DB.getById("reports", item.id);
+          if (r) {
+            try {
+              await G.reviewReport(r.id, r.status, r.semakan);
+            } catch (e) {
+              await G.pushReport(r, true);
+            }
+          }
+        } else if (item.type === "deleteReport") {
+          await G.deleteReport(item.id);
+        }
+        G.dequeuePending(item.key);
+      } catch (err) {
+        console.warn("Barisan sync tertangguh untuk " + item.key + ":", err);
+      }
+    }
+    refreshSyncBadge();
+  }
+
+  async function pushAllLocalDataToGoogle(opts) {
+    if (!G || !G.isConfigured()) {
+      throw new Error("Integrasi Google Sheet belum dikonfigurasi.");
+    }
+    opts = opts || {};
+    updateSyncUI("syncing", "Memuat naik...");
+    try {
+      const teachers = await DB.getAll("teachers");
+      const schedules = await DB.getAll("schedules");
+      const reports = await DB.getAll("reports");
+
+      if (opts.overwriteRemote) {
+        try {
+          const remote = await G.pullAll();
+          const localTeacherIds = new Set(teachers.map(function (x) { return x.id; }));
+          const localScheduleIds = new Set(schedules.map(function (x) { return x.id; }));
+          const localReportIds = new Set(reports.map(function (x) { return x.id; }));
+          if (Array.isArray(remote.teachers)) {
+            for (let i = 0; i < remote.teachers.length; i++) {
+              if (!localTeacherIds.has(remote.teachers[i].id)) {
+                await G.deleteTeacher(remote.teachers[i].id);
+              }
+            }
+          }
+          if (Array.isArray(remote.schedules)) {
+            for (let i = 0; i < remote.schedules.length; i++) {
+              if (!localScheduleIds.has(remote.schedules[i].id)) {
+                await G.deleteSchedule(remote.schedules[i].id);
+              }
+            }
+          }
+          if (Array.isArray(remote.reports)) {
+            for (let i = 0; i < remote.reports.length; i++) {
+              if (!localReportIds.has(remote.reports[i].id)) {
+                await G.deleteReport(remote.reports[i].id);
+              }
+            }
+          }
+        } catch (cleanupErr) {
+          console.warn("Gagal menyemak rekod lama di Google Sheet:", cleanupErr);
+        }
+      }
+
+      for (let i = 0; i < teachers.length; i++) {
+        await G.saveTeacher(teachers[i]);
+      }
+      for (let i = 0; i < schedules.length; i++) {
+        await G.saveSchedule(schedules[i]);
+      }
+      if (reports.length) {
+        await G.bulkSyncReports(reports);
+      }
+      const settingsPayload = await buildCloudSettingsPayload({
+        teachersSynced: true,
+        schedulesSynced: true,
+        reportsSynced: true
+      });
+      await G.saveSettings(settingsPayload);
+      G.clearPendingQueue();
+      const cfg = G.loadConfig();
+      cfg.lastSyncedAt = new Date().toISOString();
+      G.saveConfig(cfg);
+      refreshSyncBadge();
+      return {
+        teachers: teachers.length,
+        schedules: schedules.length,
+        reports: reports.length
+      };
+    } catch (err) {
+      updateSyncUI("error");
+      throw err;
+    }
+  }
+
+  function isUserEditingField() {
+    const active = document.activeElement;
+    if (!active) return false;
+    const tag = (active.tagName || "").toUpperCase();
+    if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") return false;
+    const pageContent = document.getElementById("page-content");
+    return !!(pageContent && pageContent.contains(active));
+  }
+
   async function syncFromGoogle(silent) {
     if (!G || !G.isConfigured()) {
       updateSyncUI("offline");
       return false;
     }
-    try {
-      updateSyncUI("syncing");
-      const data = await G.pullAll();
-      if (Array.isArray(data.reports)) {
-        await DB.clearStore("reports");
-        await DB.bulkPut("reports", data.reports);
-      }
-      if (Array.isArray(data.teachers) && data.teachers.length) {
-        await DB.clearStore("teachers");
-        await DB.bulkPut("teachers", data.teachers);
-      }
-      if (Array.isArray(data.schedules) && data.schedules.length) {
-        await DB.clearStore("schedules");
-        await DB.bulkPut("schedules", data.schedules);
-      }
-      if (data.settings && data.settings.school) {
-        await DB.put("settings", Object.assign({ id: "config" }, data.settings));
-      }
-      await refreshData();
-      updateBrandChrome();
-      updateSyncUI("online");
-      if (state.user && (state.page === "dashboard" || state.page === "reports" || state.page === "schedule" || state.page === "admin")) {
-        const content = document.getElementById("page-content");
-        if (state.page === "dashboard") renderDashboard(content);
-        else if (state.page === "reports") renderReportsPage(content);
-        else if (state.page === "schedule") renderSchedulePage(content);
-        else if (state.page === "admin") Admin.renderAdminPage(content, ctx());
-      }
-      if (!silent) {
-        U.toast("Berjaya segerak dari Google Sheet (" + (data.reports ? data.reports.length : 0) + " laporan).", "success");
-      }
-      return true;
-    } catch (err) {
-      updateSyncUI("error");
-      if (!silent) {
-        U.toast("Gagal segerak dari Google Sheet: " + err.message, "danger");
-      }
-      return false;
+    if (syncInFlight) {
+      return syncInFlight;
     }
+    syncInFlight = (async function () {
+      try {
+        updateSyncUI("syncing");
+        await flushPendingSync();
+        const data = await G.pullAll();
+        const remoteMeta = (data.settings && data.settings.syncMeta) || {};
+
+        if (!G.hasPendingForStore("settings") && data.settings && data.settings.school) {
+          const cleanSettings = {
+            id: "config",
+            school: data.settings.school,
+            system: data.settings.system || (state.settings && state.settings.system) || global.SPGBSeed.buildSeedData().settings[0].system,
+            syncMeta: remoteMeta
+          };
+          await DB.put("settings", cleanSettings);
+          if (Array.isArray(data.settings.users) && data.settings.users.length) {
+            await DB.clearStore("users");
+            await DB.bulkPut("users", data.settings.users);
+          }
+        }
+        if (!G.hasPendingForStore("reports") && Array.isArray(data.reports)) {
+          await DB.clearStore("reports");
+          if (data.reports.length) await DB.bulkPut("reports", data.reports);
+        }
+        if (!G.hasPendingForStore("teachers") && Array.isArray(data.teachers) && (data.teachers.length > 0 || remoteMeta.teachersSynced)) {
+          await DB.clearStore("teachers");
+          if (data.teachers.length) await DB.bulkPut("teachers", data.teachers);
+        }
+        if (!G.hasPendingForStore("schedules") && Array.isArray(data.schedules) && (data.schedules.length > 0 || remoteMeta.schedulesSynced)) {
+          await DB.clearStore("schedules");
+          if (data.schedules.length) await DB.bulkPut("schedules", data.schedules);
+        }
+
+        await refreshData();
+        updateBrandChrome();
+        lastPullFinishedAt = Date.now();
+        refreshSyncBadge();
+
+        if (state.user && !isUserEditingField() && (state.page === "dashboard" || state.page === "reports" || state.page === "schedule" || state.page === "admin")) {
+          const content = document.getElementById("page-content");
+          if (state.page === "dashboard") renderDashboard(content);
+          else if (state.page === "reports") renderReportsPage(content);
+          else if (state.page === "schedule") renderSchedulePage(content);
+          else if (state.page === "admin") Admin.renderAdminPage(content, ctx());
+        }
+        if (!silent) {
+          const pendingLeft = G.getPendingCount();
+          if (pendingLeft > 0) {
+            U.toast("Segerak selesai, namun masih terdapat " + pendingLeft + " perubahan menunggu sambungan.", "warning");
+          } else {
+            U.toast("Berjaya segerak dari Google Sheet (" + (data.reports ? data.reports.length : 0) + " laporan).", "success");
+          }
+        }
+        return true;
+      } catch (err) {
+        updateSyncUI("error");
+        if (!silent) {
+          U.toast("Gagal segerak dari Google Sheet: " + err.message, "danger");
+        }
+        return false;
+      } finally {
+        syncInFlight = null;
+      }
+    })();
+    return syncInFlight;
   }
 
   function startAutoSync() {
@@ -7180,7 +7760,7 @@ textarea.form-control {
       return;
     }
     const cfg = G.loadConfig();
-    updateSyncUI("online");
+    refreshSyncBadge();
     if (cfg.autoSync !== false) {
       const ms = Math.max(20, Number(cfg.syncIntervalSec) || 60) * 1000;
       autoSyncTimer = setInterval(function () {
@@ -7272,13 +7852,15 @@ textarea.form-control {
     const cfg = G.loadConfig();
     const isSuper = state.user && state.user.role === "superadmin";
     const configured = G.isConfigured();
+    const pendingCount = G.getPendingCount();
     U.openModal({
       title: "Status Integrasi Google Sheet & Drive",
       body:
         '<div style="display:grid;gap:12px;">' +
-        '<div class="alert ' + (configured ? "alert-success" : "alert-warning") + '">' +
-        U.icon(configured ? "checkCircle" : "alert") +
+        '<div class="alert ' + (configured ? (pendingCount ? "alert-warning" : "alert-success") : "alert-warning") + '">' +
+        U.icon(configured ? (pendingCount ? "alert" : "checkCircle") : "alert") +
         '<div class="alert-content"><b>' + (configured ? "Disambung ke Google Sheet & Google Drive" : "Belum Disambung") + "</b>" +
+        (pendingCount ? "<br><b>" + pendingCount + " perubahan belum disegerak</b> — klik Segerak Sekarang untuk muat naik." : "") +
         (cfg.lastSyncedAt ? "<br>Segerak terakhir: " + U.esc(U.formatDateTimeBM(cfg.lastSyncedAt)) : "<br>Masukkan URL Web App Apps Script (<code>/exec</code>) untuk aktifkan auto-sync.") +
         "</div></div>" +
         '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">' +
@@ -7297,6 +7879,19 @@ textarea.form-control {
         onClick: async function () {
           U.closeModal();
           await syncFromGoogle(false);
+        }
+      }] : []).concat(configured && isSuper ? [{
+        html: U.icon("upload") + " Muat Naik Semua Data",
+        cls: "btn-outline-primary",
+        onClick: async function () {
+          U.closeModal();
+          try {
+            U.toast("Sedang memuat naik semua data tempatan ke Google Sheet...", "info");
+            const summary = await pushAllLocalDataToGoogle({ overwriteRemote: false });
+            U.toast("Semua data (Tetapan, " + summary.teachers + " guru, " + summary.schedules + " jadual, " + summary.reports + " laporan) berjaya disimpan ke Google Sheet!", "success");
+          } catch (err) {
+            U.toast("Gagal memuat naik semua data: " + err.message, "danger");
+          }
         }
       }] : []).concat(isSuper ? [{
         html: U.icon("settings") + " Tetapan Penuh",
@@ -7328,7 +7923,14 @@ textarea.form-control {
       refreshData: refreshData,
       updateBrandChrome: updateBrandChrome,
       updateSyncUI: updateSyncUI,
+      refreshSyncBadge: refreshSyncBadge,
       syncFromGoogle: syncFromGoogle,
+      syncSettingsToGoogle: syncSettingsToGoogle,
+      syncTeacherChange: syncTeacherChange,
+      syncScheduleChange: syncScheduleChange,
+      syncReviewToGoogle: syncReviewToGoogle,
+      syncDeleteReportToGoogle: syncDeleteReportToGoogle,
+      pushAllLocalDataToGoogle: pushAllLocalDataToGoogle,
       startAutoSync: startAutoSync,
       generateDashboardPdf: generateDashboardPdfToDrive,
       generateIndividualPdf: generateIndividualPdfToDrive,
@@ -7683,11 +8285,14 @@ textarea.form-control {
           });
           if (!ok) return;
           await DB.remove("reports", r.id);
-          if (G && G.isConfigured()) {
-            try { await G.deleteReport(r.id); } catch (e) {}
-          }
+          const syncOk = await syncDeleteReportToGoogle(r.id);
           await refreshData();
-          U.toast("Laporan telah dipadam.", "success");
+          U.toast(
+            syncOk
+              ? "Laporan telah dipadam & disegerak ke Google Sheet."
+              : "Laporan dipadam tempatan (akan auto-sync ke Google Sheet).",
+            syncOk ? "success" : "warning"
+          );
           renderResults();
         });
       });
@@ -7748,7 +8353,7 @@ textarea.form-control {
         }).join("") + "</div></div>"
       : "";
 
-    const reviewerName = r.semakan ? r.semakan.disemakOlehNama : (sch.pkHem || sch.guruBesar);
+    const reviewerName = r.semakan ? r.semakan.disemakOlehNama : (sch.pkHem || sch.gpk || sch.guruBesar);
     const reviewerRole = r.semakan ? r.semakan.disemakOlehJawatan : "Penolong Kanan HEM / Guru Besar";
 
     return (
@@ -7948,7 +8553,10 @@ textarea.form-control {
     startAutoSync();
     navigate("dashboard");
     if (G && G.isConfigured()) {
-      syncFromGoogle(true);
+      const recentlySynced = (Date.now() - lastPullFinishedAt) < 5000 && G.getPendingCount() === 0;
+      if (!recentlySynced) {
+        syncFromGoogle(true);
+      }
     }
   }
 
@@ -8026,6 +8634,11 @@ textarea.form-control {
       state.reports = seed.reports;
     }
 
+    // Segerak awal dari Google Sheet sebelum log masuk supaya nama/logo sekolah & akaun sentiasa terkini di semua peranti
+    if (G && G.isConfigured()) {
+      initialSyncPromise = syncFromGoogle(true).catch(function () { return false; });
+    }
+
     // Global UI handlers
     document.getElementById("menu-toggle-btn").addEventListener("click", openSidebar);
     document.getElementById("close-sidebar-btn").addEventListener("click", closeSidebar);
@@ -8039,6 +8652,25 @@ textarea.form-control {
     document.getElementById("lightbox-close").addEventListener("click", U.closeLightbox);
     document.getElementById("lightbox-root").addEventListener("click", function (ev) {
       if (ev.target.id === "lightbox-root") U.closeLightbox();
+    });
+
+    // Auto-sync segera apabila pengguna kembali ke tab/peranti atau sambungan internet pulih
+    function triggerResumeSync() {
+      if (!G || !G.isConfigured()) return;
+      const hasPending = G.getPendingCount() > 0;
+      const stale = (Date.now() - lastPullFinishedAt) > 15000;
+      if (hasPending || stale) {
+        syncFromGoogle(true);
+      }
+    }
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) triggerResumeSync();
+    });
+    window.addEventListener("focus", triggerResumeSync);
+    window.addEventListener("online", function () {
+      if (G && G.isConfigured()) {
+        syncFromGoogle(true);
+      }
     });
 
     // Toggle password
@@ -8057,11 +8689,20 @@ textarea.form-control {
     });
 
     // Submit log masuk
-    document.getElementById("login-form").addEventListener("submit", function (ev) {
+    document.getElementById("login-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();
       const errEl = document.getElementById("login-error");
       const id = document.getElementById("login-username").value.trim().toLowerCase();
       const pass = document.getElementById("login-password").value;
+
+      if (initialSyncPromise) {
+        try {
+          await Promise.race([
+            initialSyncPromise,
+            new Promise(function (resolve) { setTimeout(resolve, 4000); })
+          ]);
+        } catch (e) {}
+      }
 
       const user = state.users.find(function (u) {
         return (u.username && u.username.toLowerCase() === id) || (u.emel && u.emel.toLowerCase() === id);
@@ -8089,6 +8730,14 @@ textarea.form-control {
       showApp();
       U.toast("Selamat datang, " + user.nama + "!", "success");
     });
+
+    // Tunggu seketika (maks 2.5s) supaya data terkini dari Google Sheet dipaparkan terus pada skrin log masuk/utama
+    if (initialSyncPromise) {
+      await Promise.race([
+        initialSyncPromise,
+        new Promise(function (resolve) { setTimeout(resolve, 2500); })
+      ]);
+    }
 
     // Pulihkan sesi sebelumnya jika masih aktif
     let savedId = null;

@@ -2867,6 +2867,7 @@ textarea.form-control {
         <h1 class="login-title">SISTEM PELAPORAN<br />GURU BERTUGAS</h1>
         <p id="login-school-name" class="login-school">SK Taman Maju</p>
         <p id="login-school-code" class="login-code">Kod Sekolah: WBA0024</p>
+        <p id="login-sync-status" class="login-code" style="margin-top:6px;font-size:0.78rem;opacity:0.85;"></p>
         <div class="login-features">
           <div class="login-feature-item">
             <span class="lf-dot"></span> Rekod harian pantas &amp; mesra telefon pintar
@@ -3368,6 +3369,41 @@ textarea.form-control {
     });
   }
 
+  function compressDataUrl(dataUrl, maxDim, quality) {
+    maxDim = maxDim || 200;
+    quality = quality || 0.75;
+    return new Promise(function (resolve, reject) {
+      if (!dataUrl || typeof dataUrl !== "string" || dataUrl.indexOf("data:image/") !== 0) {
+        resolve(dataUrl || "");
+        return;
+      }
+      const img = new Image();
+      img.onerror = function () { reject(new Error("Gagal memampatkan data logo.")); };
+      img.onload = function () {
+        let w = img.width;
+        let h = img.height;
+        if (w > maxDim || h > maxDim) {
+          if (w >= h) {
+            h = Math.round((h * maxDim) / w);
+            w = maxDim;
+          } else {
+            w = Math.round((w * maxDim) / h);
+            h = maxDim;
+          }
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, w);
+        canvas.height = Math.max(1, h);
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      };
+      img.src = dataUrl;
+    });
+  }
+
   // Toast Notification
   function toast(message, type) {
     const container = document.getElementById("toast-container");
@@ -3651,6 +3687,7 @@ textarea.form-control {
     ratingScore: ratingScore,
     computeOverallCleanliness: computeOverallCleanliness,
     compressImage: compressImage,
+    compressDataUrl: compressDataUrl,
     toast: toast,
     openModal: openModal,
     closeModal: closeModal,
@@ -6906,10 +6943,11 @@ textarea.form-control {
         }
         await ctx.refreshData();
         ctx.updateBrandChrome();
+        const syncErrText = (!syncOk && ctx.getLastSyncError && ctx.getLastSyncError()) ? " (" + ctx.getLastSyncError() + ")" : "";
         U.toast(
           syncOk
             ? "Tetapan sekolah & sistem berjaya disimpan & disegerak ke Google Sheet (kekal di semua peranti)."
-            : "Tetapan disimpan tempatan (akan auto-sync ke Google Sheet apabila sambungan pulih).",
+            : "Tetapan disimpan tempatan sahaja" + syncErrText + ". Akan auto-sync semula ke Google Sheet.",
           syncOk ? "success" : "warning"
         );
         renderSettingsPage(container, ctx);
@@ -7341,10 +7379,23 @@ textarea.form-control {
   let syncInFlight = null;
   let lastPullFinishedAt = 0;
   let initialSyncPromise = null;
+  let lastSyncError = "";
+
+  function setLoginSyncStatus(text) {
+    const el = document.getElementById("login-sync-status");
+    if (el) el.textContent = text || "";
+  }
 
   function updateSyncUI(status, customLabel) {
     const btn = document.getElementById("topbar-sync-btn");
     const txt = document.getElementById("topbar-sync-text");
+    if (status === "syncing") {
+      setLoginSyncStatus("Menyegerak data sekolah terkini...");
+    } else if (status === "online") {
+      setLoginSyncStatus("Data disegerak dengan Google Sheet");
+    } else if (status === "error") {
+      setLoginSyncStatus(customLabel || "Segerak Google Sheet tertangguh");
+    }
     if (!btn || !txt) return;
     btn.classList.remove("sync-offline", "sync-online", "sync-syncing", "sync-error");
     if (status === "online") {
@@ -7381,9 +7432,37 @@ textarea.form-control {
     const syncMeta = Object.assign({}, localCfg.syncMeta || {}, extraMeta || {}, {
       updatedAt: new Date().toISOString()
     });
+    let schoolCopy = Object.assign({}, localCfg.school);
+    // Pastikan logo yang dimuat naik sebelum ini turut dimampatkan supaya sentiasa muat dalam had sel Google Sheet (50,000 aksara)
+    if (schoolCopy.logoDataUrl && typeof schoolCopy.logoDataUrl === "string" && schoolCopy.logoDataUrl.indexOf("data:image/") === 0 && typeof U.compressDataUrl === "function") {
+      const steps = [
+        { dim: 220, q: 0.80 },
+        { dim: 180, q: 0.70 },
+        { dim: 140, q: 0.60 },
+        { dim: 110, q: 0.50 },
+        { dim: 84, q: 0.42 }
+      ];
+      let currentLogo = schoolCopy.logoDataUrl;
+      for (let i = 0; i < steps.length; i++) {
+        const testPayload = {
+          id: "config",
+          school: Object.assign({}, schoolCopy, { logoDataUrl: currentLogo }),
+          system: localCfg.system,
+          users: users,
+          syncMeta: syncMeta
+        };
+        if (JSON.stringify(testPayload).length <= 44000) break;
+        try {
+          currentLogo = await U.compressDataUrl(schoolCopy.logoDataUrl, steps[i].dim, steps[i].q);
+        } catch (e) {
+          break;
+        }
+      }
+      schoolCopy.logoDataUrl = currentLogo;
+    }
     const cleanLocal = {
       id: "config",
-      school: localCfg.school,
+      school: schoolCopy,
       system: localCfg.system,
       syncMeta: syncMeta
     };
@@ -7403,10 +7482,12 @@ textarea.form-control {
     try {
       const payload = await buildCloudSettingsPayload(extraMeta);
       await G.saveSettings(payload);
+      lastSyncError = "";
       G.dequeuePending("saveSettings:config");
       refreshSyncBadge();
       return true;
     } catch (err) {
+      lastSyncError = (err && err.message) ? err.message : String(err);
       console.warn("Gagal segerak tetapan ke Google Sheet:", err);
       G.enqueuePending("saveSettings", "config");
       refreshSyncBadge();
@@ -7675,6 +7756,33 @@ textarea.form-control {
     return !!(pageContent && pageContent.contains(active));
   }
 
+  async function hasCustomizedLocalData() {
+    const seed = global.SPGBSeed.buildSeedData();
+    const seedSch = seed.settings[0].school;
+    const localCfg = (await DB.getById("settings", "config")) || state.settings;
+    if (localCfg && localCfg.school) {
+      const sch = localCfg.school;
+      if (
+        sch.nama !== seedSch.nama ||
+        sch.kod !== seedSch.kod ||
+        Boolean(sch.logoDataUrl) ||
+        sch.guruBesar !== seedSch.guruBesar ||
+        sch.alamat !== seedSch.alamat ||
+        sch.emel !== seedSch.emel ||
+        sch.telefon !== seedSch.telefon
+      ) {
+        return true;
+      }
+    }
+    const localUsers = await DB.getAll("users");
+    if (localUsers.length !== seed.users.length) return true;
+    const localTeachers = await DB.getAll("teachers");
+    if (localTeachers.length !== seed.teachers.length) return true;
+    const localSchedules = await DB.getAll("schedules");
+    if (localSchedules.length !== seed.schedules.length) return true;
+    return false;
+  }
+
   async function syncFromGoogle(silent) {
     if (!G || !G.isConfigured()) {
       updateSyncUI("offline");
@@ -7689,6 +7797,35 @@ textarea.form-control {
         await flushPendingSync();
         const data = await G.pullAll();
         const remoteMeta = (data.settings && data.settings.syncMeta) || {};
+
+        // Jika Google Sheet belum mempunyai tetapan sekolah tetapi peranti ini sudah mempunyai data tersuai,
+        // muat naik secara automatik supaya semua peranti lain terus menerima perubahan tersebut.
+        if ((!data.settings || !data.settings.school) && !G.hasPendingForStore("settings")) {
+          const customized = await hasCustomizedLocalData();
+          if (customized) {
+            setLoginSyncStatus("Memuat naik tetapan sekolah ke Google Sheet...");
+            const okSettings = await syncSettingsToGoogle();
+            if (okSettings) {
+              try {
+                if (!Array.isArray(data.teachers) || !data.teachers.length) {
+                  const allT = await DB.getAll("teachers");
+                  for (let i = 0; i < allT.length; i++) {
+                    await G.saveTeacher(allT[i]);
+                  }
+                }
+                if (!Array.isArray(data.schedules) || !data.schedules.length) {
+                  const allS = await DB.getAll("schedules");
+                  for (let i = 0; i < allS.length; i++) {
+                    await G.saveSchedule(allS[i]);
+                  }
+                }
+                await syncSettingsToGoogle({ teachersSynced: true, schedulesSynced: true });
+              } catch (migErr) {
+                console.warn("Sebahagian migrasi awal tertangguh:", migErr);
+              }
+            }
+          }
+        }
 
         if (!G.hasPendingForStore("settings") && data.settings && data.settings.school) {
           const cleanSettings = {
@@ -7731,16 +7868,17 @@ textarea.form-control {
         if (!silent) {
           const pendingLeft = G.getPendingCount();
           if (pendingLeft > 0) {
-            U.toast("Segerak selesai, namun masih terdapat " + pendingLeft + " perubahan menunggu sambungan.", "warning");
+            U.toast("Segerak selesai, namun masih terdapat " + pendingLeft + " perubahan menunggu sambungan" + (lastSyncError ? " (" + lastSyncError + ")" : "") + ".", "warning");
           } else {
-            U.toast("Berjaya segerak dari Google Sheet (" + (data.reports ? data.reports.length : 0) + " laporan).", "success");
+            U.toast("Berjaya segerak dengan Google Sheet (" + (data.reports ? data.reports.length : 0) + " laporan).", "success");
           }
         }
         return true;
       } catch (err) {
+        lastSyncError = (err && err.message) ? err.message : String(err);
         updateSyncUI("error");
         if (!silent) {
-          U.toast("Gagal segerak dari Google Sheet: " + err.message, "danger");
+          U.toast("Gagal segerak dari Google Sheet: " + lastSyncError, "danger");
         }
         return false;
       } finally {
@@ -7861,6 +7999,7 @@ textarea.form-control {
         U.icon(configured ? (pendingCount ? "alert" : "checkCircle") : "alert") +
         '<div class="alert-content"><b>' + (configured ? "Disambung ke Google Sheet & Google Drive" : "Belum Disambung") + "</b>" +
         (pendingCount ? "<br><b>" + pendingCount + " perubahan belum disegerak</b> — klik Segerak Sekarang untuk muat naik." : "") +
+        (lastSyncError ? "<br><span style='color:#b91c1c;'>Ralat terakhir: " + U.esc(lastSyncError) + "</span>" : "") +
         (cfg.lastSyncedAt ? "<br>Segerak terakhir: " + U.esc(U.formatDateTimeBM(cfg.lastSyncedAt)) : "<br>Masukkan URL Web App Apps Script (<code>/exec</code>) untuk aktifkan auto-sync.") +
         "</div></div>" +
         '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">' +
@@ -7924,6 +8063,7 @@ textarea.form-control {
       updateBrandChrome: updateBrandChrome,
       updateSyncUI: updateSyncUI,
       refreshSyncBadge: refreshSyncBadge,
+      getLastSyncError: function () { return lastSyncError; },
       syncFromGoogle: syncFromGoogle,
       syncSettingsToGoogle: syncSettingsToGoogle,
       syncTeacherChange: syncTeacherChange,

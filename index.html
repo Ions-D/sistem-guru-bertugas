@@ -2933,7 +2933,7 @@ textarea.form-control {
 
         <div class="demo-access-box">
           <div class="demo-access-title">Akses Pantas Akaun Sistem</div>
-          <p class="demo-access-desc">Klik salah satu akaun di bawah untuk mengisi ID pengguna secara automatik, kemudian masukkan kata laluan anda:</p>
+          <p class="demo-access-desc">Klik akaun Guru Bertugas atau Pentadbir untuk log masuk terus (1-klik). Akaun Super Admin memerlukan kata laluan:</p>
           <div id="login-quick-accounts" class="demo-chips">
             <div style="font-size:0.82rem;color:#64748b;padding:8px 0;">Memuatkan senarai akaun...</div>
           </div>
@@ -7253,9 +7253,11 @@ textarea.form-control {
     const currentUsername = (document.getElementById("login-username") && document.getElementById("login-username").value || "").trim().toLowerCase();
     slot.innerHTML = activeUsers.map(function (u) {
       const roleCls = u.role === "superadmin" ? "role-super" : u.role === "pentadbir" ? "role-admin" : "role-guru";
+      const isDirect = u.role === "guru" || u.role === "pentadbir";
       const isSelected = currentUsername && currentUsername === String(u.username).trim().toLowerCase();
-      const subtitle = u.jawatan ? (u.username + " • " + u.jawatan) : u.username;
-      return '<button type="button" class="demo-chip' + (isSelected ? " selected" : "") + '" data-quick-user="' + U.esc(u.username) + '">' +
+      const baseInfo = u.jawatan ? (u.username + " • " + u.jawatan) : u.username;
+      const subtitle = isDirect ? (baseInfo + " • Log masuk 1-klik") : (baseInfo + " • Perlu kata laluan");
+      return '<button type="button" class="demo-chip' + (isSelected ? " selected" : "") + '" data-quick-user="' + U.esc(u.username) + '" data-quick-direct="' + (isDirect ? "1" : "0") + '">' +
         '<span class="demo-chip-role ' + roleCls + '">' + U.esc(U.roleLabel(u.role)) + "</span>" +
         '<span class="demo-chip-name">' + U.esc(u.nama) + "</span>" +
         '<span class="demo-chip-cred">' + U.esc(subtitle) + "</span>" +
@@ -8848,25 +8850,49 @@ textarea.form-control {
       inp.type = inp.type === "password" ? "text" : "password";
     });
 
-    // Akses pantas akaun sistem (diisi dinamik daripada senarai akaun aktif dalam sistem)
+    // Akses pantas akaun sistem (1-klik untuk Guru Bertugas & Pentadbir; kata laluan tetap diperlukan untuk Super Admin)
     const quickSlot = document.getElementById("login-quick-accounts");
     if (quickSlot) {
-      quickSlot.addEventListener("click", function (ev) {
+      quickSlot.addEventListener("click", async function (ev) {
         const chip = ev.target.closest("[data-quick-user]");
         if (!chip) return;
-        const uname = chip.getAttribute("data-quick-user") || "";
+        const uname = (chip.getAttribute("data-quick-user") || "").trim();
+        const unameLower = uname.toLowerCase();
         const userInp = document.getElementById("login-username");
         const passInp = document.getElementById("login-password");
         const errEl = document.getElementById("login-error");
         if (userInp) userInp.value = uname;
-        if (passInp) {
-          passInp.value = "";
-          passInp.focus();
-        }
         if (errEl) errEl.classList.add("hidden");
         quickSlot.querySelectorAll(".demo-chip").forEach(function (el) {
           el.classList.toggle("selected", el === chip);
         });
+
+        if (initialSyncPromise) {
+          try {
+            await Promise.race([
+              initialSyncPromise,
+              new Promise(function (resolve) { setTimeout(resolve, 4000); })
+            ]);
+          } catch (e) {}
+        }
+
+        const user = state.users.find(function (u) {
+          return u && u.aktif !== false && u.username && u.username.toLowerCase() === unameLower;
+        });
+
+        if (user && (user.role === "guru" || user.role === "pentadbir")) {
+          state.user = user;
+          try { localStorage.setItem(SESSION_KEY, user.id); } catch (e) {}
+          showApp();
+          U.toast("Selamat datang, " + user.nama + "!", "success");
+          return;
+        }
+
+        if (passInp) {
+          passInp.value = "";
+          passInp.focus();
+        }
+        U.toast("Akaun Super Admin memerlukan kata laluan untuk log masuk.", "info");
       });
     }
 

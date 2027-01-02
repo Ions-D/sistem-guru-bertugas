@@ -342,6 +342,9 @@ button, input, select, textarea {
 .demo-chips {
   display: grid;
   gap: 8px;
+  max-height: 248px;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 
 .demo-chip {
@@ -359,7 +362,8 @@ button, input, select, textarea {
   transition: all var(--transition);
 }
 
-.demo-chip:hover {
+.demo-chip:hover,
+.demo-chip.selected {
   border-color: var(--blue-600);
   background: var(--blue-50);
   transform: translateY(-1px);
@@ -2899,7 +2903,7 @@ textarea.form-control {
               type="text"
               id="login-username"
               class="form-control"
-              placeholder="Contoh: ahmad.zaki atau ahmad@sekolah.edu.my"
+              placeholder="Contoh: groupa, pk.hem atau superadmin"
               autocomplete="username"
               required
             />
@@ -2928,24 +2932,10 @@ textarea.form-control {
         </form>
 
         <div class="demo-access-box">
-          <div class="demo-access-title">Akses Pantas Akaun Demo</div>
-          <p class="demo-access-desc">Klik salah satu peranan di bawah untuk mengisi maklumat log masuk:</p>
-          <div class="demo-chips">
-            <button type="button" class="demo-chip" data-demo-user="ahmad.zaki" data-demo-pass="guru123">
-              <span class="demo-chip-role role-guru">Guru Bertugas</span>
-              <span class="demo-chip-name">Cikgu Ahmad Zaki</span>
-              <span class="demo-chip-cred">ahmad.zaki / guru123</span>
-            </button>
-            <button type="button" class="demo-chip" data-demo-user="pk.hem" data-demo-pass="admin123">
-              <span class="demo-chip-role role-admin">Pentadbir</span>
-              <span class="demo-chip-name">Pn. Hajjah Rosmah</span>
-              <span class="demo-chip-cred">pk.hem / admin123</span>
-            </button>
-            <button type="button" class="demo-chip" data-demo-user="superadmin" data-demo-pass="super123">
-              <span class="demo-chip-role role-super">Super Admin</span>
-              <span class="demo-chip-name">En. Mohd Faizal</span>
-              <span class="demo-chip-cred">superadmin / super123</span>
-            </button>
+          <div class="demo-access-title">Akses Pantas Akaun Sistem</div>
+          <p class="demo-access-desc">Klik salah satu akaun di bawah untuk mengisi ID pengguna secara automatik, kemudian masukkan kata laluan anda:</p>
+          <div id="login-quick-accounts" class="demo-chips">
+            <div style="font-size:0.82rem;color:#64748b;padding:8px 0;">Memuatkan senarai akaun...</div>
           </div>
         </div>
       </div>
@@ -7235,6 +7225,44 @@ textarea.form-control {
     updateNotifBadge();
   }
 
+  function renderQuickAccessAccounts() {
+    const slot = document.getElementById("login-quick-accounts");
+    if (!slot) return;
+    const roleOrder = { guru: 1, pentadbir: 2, superadmin: 3 };
+    const seen = new Set();
+    const activeUsers = (state.users || [])
+      .filter(function (u) {
+        if (!u || u.aktif === false || !u.username) return false;
+        const key = String(u.username).trim().toLowerCase();
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort(function (a, b) {
+        const ra = roleOrder[a.role] || 9;
+        const rb = roleOrder[b.role] || 9;
+        if (ra !== rb) return ra - rb;
+        return String(a.username || "").localeCompare(String(b.username || ""));
+      });
+
+    if (!activeUsers.length) {
+      slot.innerHTML = '<div style="font-size:0.82rem;color:#64748b;padding:8px 0;">Tiada akaun aktif ditemui.</div>';
+      return;
+    }
+
+    const currentUsername = (document.getElementById("login-username") && document.getElementById("login-username").value || "").trim().toLowerCase();
+    slot.innerHTML = activeUsers.map(function (u) {
+      const roleCls = u.role === "superadmin" ? "role-super" : u.role === "pentadbir" ? "role-admin" : "role-guru";
+      const isSelected = currentUsername && currentUsername === String(u.username).trim().toLowerCase();
+      const subtitle = u.jawatan ? (u.username + " • " + u.jawatan) : u.username;
+      return '<button type="button" class="demo-chip' + (isSelected ? " selected" : "") + '" data-quick-user="' + U.esc(u.username) + '">' +
+        '<span class="demo-chip-role ' + roleCls + '">' + U.esc(U.roleLabel(u.role)) + "</span>" +
+        '<span class="demo-chip-name">' + U.esc(u.nama) + "</span>" +
+        '<span class="demo-chip-cred">' + U.esc(subtitle) + "</span>" +
+        "</button>";
+    }).join("");
+  }
+
   function updateBrandChrome() {
     const sch = state.settings.school;
     const sys = state.settings.system;
@@ -7252,6 +7280,7 @@ textarea.form-control {
     document.getElementById("sidebar-week-label").textContent = "Minggu " + curWeek;
     document.getElementById("sidebar-year-label").textContent = sys.tahunAkademik;
     document.getElementById("topbar-date-text").textContent = U.formatDateBM(U.toISODate(new Date()), true);
+    renderQuickAccessAccounts();
   }
 
   function updateNotifBadge() {
@@ -8819,14 +8848,27 @@ textarea.form-control {
       inp.type = inp.type === "password" ? "text" : "password";
     });
 
-    // Demo login chips
-    document.querySelectorAll("[data-demo-user]").forEach(function (chip) {
-      chip.addEventListener("click", function () {
-        document.getElementById("login-username").value = chip.getAttribute("data-demo-user");
-        document.getElementById("login-password").value = chip.getAttribute("data-demo-pass");
-        document.getElementById("login-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    // Akses pantas akaun sistem (diisi dinamik daripada senarai akaun aktif dalam sistem)
+    const quickSlot = document.getElementById("login-quick-accounts");
+    if (quickSlot) {
+      quickSlot.addEventListener("click", function (ev) {
+        const chip = ev.target.closest("[data-quick-user]");
+        if (!chip) return;
+        const uname = chip.getAttribute("data-quick-user") || "";
+        const userInp = document.getElementById("login-username");
+        const passInp = document.getElementById("login-password");
+        const errEl = document.getElementById("login-error");
+        if (userInp) userInp.value = uname;
+        if (passInp) {
+          passInp.value = "";
+          passInp.focus();
+        }
+        if (errEl) errEl.classList.add("hidden");
+        quickSlot.querySelectorAll(".demo-chip").forEach(function (el) {
+          el.classList.toggle("selected", el === chip);
+        });
       });
-    });
+    }
 
     // Submit log masuk
     document.getElementById("login-form").addEventListener("submit", async function (ev) {
